@@ -1,0 +1,81 @@
+name: Build firmware
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO and esptool
+        run: pip install platformio 'esptool>=4.8,<5'
+
+      - name: Build
+        shell: bash
+        run: pio run -e esp32c3 2>&1 | tee build.log
+
+      - name: Show compile errors as annotations
+        if: failure()
+        run: |
+          grep -E 'error:|Error:|undefined reference|UnknownPackage' build.log | head -10 |
+            while IFS= read -r l; do echo "::error::$l"; done
+
+      - name: Collect and merge binaries
+        run: |
+          B=.pio/build/esp32c3
+          BOOT_APP0=$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin
+          mkdir -p dist
+          cp $B/firmware.bin $B/bootloader.bin $B/partitions.bin dist/
+          esptool.py --chip esp32c3 merge_bin -o dist/merged-firmware.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
+            0x0000  dist/bootloader.bin \
+            0x8000  dist/partitions.bin \
+            0xe000  "$BOOT_APP0" \
+            0x10000 dist/firmware.bin
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/*.bin
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The release may already exist if the tag was created in the web UI
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/merged-firmware.bin --clobber
+          else
+            gh release create "$TAG" dist/merged-firmware.bin \
+              --title "$TAG" --generate-notes --verify-tag
+          fi
